@@ -13,7 +13,6 @@ from chatdev.codes import Codes
 from chatdev.documents import Documents
 from chatdev.roster import Roster
 from chatdev.utils import log_visualize
-from ecl.memory import Memory
 
 try:
     from openai.types.chat.chat_completion_message_tool_call import ChatCompletionMessageToolCall
@@ -54,7 +53,8 @@ class ChatEnv:
         self.config = chat_env_config
         self.roster: Roster = Roster()
         self.codes: Codes = Codes()
-        self.memory: Memory = Memory()
+        # Memory is optional; initialized only when with_memory=True
+        self.memory = None
         self.proposed_images: Dict[str, str] = {}
         self.incorporated_images: Dict[str, str] = {}
         self.requirements: Documents = Documents()
@@ -96,12 +96,27 @@ class ChatEnv:
             print("{} Created".format(directory))
         else:
             os.mkdir(self.env_dict['directory'])
-    
     def init_memory(self):
+        """Initialize ECL memory (only when with_memory=True).
+
+        Designed to work regardless of the current working directory.
+        """
+        if not getattr(self.config, 'with_memory', False):
+            return
+
+        from pathlib import Path
+        from ecl.memory import Memory
+
+        repo_root = Path(__file__).resolve().parents[1]  # ChatDev-Ollama root
+        memory_dir = repo_root / 'ecl' / 'memory'
+        memory_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.memory is None:
+            self.memory = Memory(directory=str(memory_dir))
+            self.memory.__setattr__('chat_env', self)
+
         self.memory.id_enabled = True
-        self.memory.directory = os.path.join(os.getcwd(),"ecl","memory")
-        if not os.path.exists(self.memory.directory):
-            os.mkdir(self.memory.directory)
+        self.memory.directory = str(memory_dir)
         self.memory.upload()
 
     def exist_bugs(self) -> tuple[bool, str]:

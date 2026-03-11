@@ -159,6 +159,20 @@ def openai_api_key_required(func: F) -> F:
         elif 'OPENAI_API_KEY' in os.environ:
             return func(self, *args, **kwargs)
         else:
+            # Allow local OpenAI-compatible servers (e.g., Ollama) without a real API key.
+            base_url = (
+                os.environ.get("OPENAI_BASE_URL")
+                or os.environ.get("OPENAI_API_BASE")
+                or os.environ.get("OPENAI_API_BASE_URL")
+            )
+            is_local_base = bool(base_url) and ("127.0.0.1" in base_url or "localhost" in base_url)
+            using_ollama = bool(os.environ.get("OLLAMA_MODEL") or os.environ.get("OLLAMA_HOST"))
+
+            if is_local_base or using_ollama:
+                # Some client libs still expect a key string even when talking to a local server.
+                os.environ.setdefault("OPENAI_API_KEY", "ollama")
+                return func(self, *args, **kwargs)
+
             raise ValueError('OpenAI API key not found.')
 
     return wrapper

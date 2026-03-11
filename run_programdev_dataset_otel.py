@@ -22,6 +22,27 @@ def get_config_paths(company: str):
     return tuple(paths)
 
 
+def _resolve_dataset_path(dataset_arg: str) -> Path:
+    """Resolve dataset path robustly.
+
+    If dataset_arg is relative, try:
+      1) current working directory
+      2) ChatDev-Ollama repo root (directory containing this file)
+    """
+    p = Path(dataset_arg)
+    if p.is_absolute():
+        return p
+
+    repo_root = Path(__file__).resolve().parent
+    candidates = [Path.cwd() / p, repo_root / p]
+    for c in candidates:
+        if c.exists():
+            return c
+
+    tried = "\n".join(f"- {c}" for c in candidates)
+    raise FileNotFoundError(f"Dataset '{dataset_arg}' not found. Tried:\n{tried}")
+
+
 def run_one_task(task, config_name, org_name, model_type):
     project_name = task["project_name"]
     prompt = task["description"]
@@ -39,7 +60,7 @@ def run_one_task(task, config_name, org_name, model_type):
             project_name=project_name,
             org_name=org_name,
             model_type=model_type,
-            code_path=""
+            code_path="",
         )
 
         chain.pre_processing()
@@ -62,7 +83,8 @@ def main():
     # Store full messages to JSONL for later fault injection comparisons
     enable_message_store("out/messages.jsonl")
 
-    tasks = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
+    dataset_path = _resolve_dataset_path(args.dataset)
+    tasks = json.loads(dataset_path.read_text(encoding="utf-8"))
     tasks = tasks[: args.limit]
 
     for t in tasks:
