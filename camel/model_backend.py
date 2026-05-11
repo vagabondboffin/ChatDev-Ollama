@@ -210,7 +210,7 @@ class OllamaModelBackend(ModelBackend):
                     payload["max_tokens"] = max_tokens
 
                 logger.info(f"Sending request to Ollama OpenAI-compat: {url}")
-                r = requests.post(url, json=payload, timeout=60)
+                r = requests.post(url, json=payload, timeout=(30, 600))
                 r.raise_for_status()
                 return r.json()
 

@@ -1,0 +1,14 @@
+faults:
+  - id: CODING_CTO_TO_PROGRAMMER_TRUNCATE
+    hook: a2a_receive
+    selector:
+      phase_name: Coding
+      source_agent_id: Chief Technology Officer
+      target_agent_id: Programmer
+    action:
+      type: a2a.truncate
+      params:
+        max_chars: 10
+    limits:
+      probability: 1.0
+      max_times: 1

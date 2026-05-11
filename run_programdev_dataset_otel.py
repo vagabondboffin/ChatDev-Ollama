@@ -8,6 +8,20 @@ from camel.typing import ModelType
 from llmmas_otel.bootstrap import init_otlp_tracing
 from llmmas_otel.message_store import enable_message_store
 from llmmas_otel.span_factory import default_span_factory
+from llmmas_otel.injection import enable_fault_injection
+
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    v = value.strip().lower()
+    if v in {"true", "1", "yes", "y", "on"}:
+        return True
+    if v in {"false", "0", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(
+        f"Invalid boolean value: {value}. Use true/false."
+    )
 
 
 def get_config_paths(company: str):
@@ -20,27 +34,6 @@ def get_config_paths(company: str):
         p = config_dir / f
         paths.append(str(p if p.exists() else (default_dir / f)))
     return tuple(paths)
-
-
-def _resolve_dataset_path(dataset_arg: str) -> Path:
-    """Resolve dataset path robustly.
-
-    If dataset_arg is relative, try:
-      1) current working directory
-      2) ChatDev-Ollama repo root (directory containing this file)
-    """
-    p = Path(dataset_arg)
-    if p.is_absolute():
-        return p
-
-    repo_root = Path(__file__).resolve().parent
-    candidates = [Path.cwd() / p, repo_root / p]
-    for c in candidates:
-        if c.exists():
-            return c
-
-    tried = "\n".join(f"- {c}" for c in candidates)
-    raise FileNotFoundError(f"Dataset '{dataset_arg}' not found. Tried:\n{tried}")
 
 
 def run_one_task(task, config_name, org_name, model_type):
@@ -75,16 +68,30 @@ def main():
     parser.add_argument("--limit", type=int, default=3)
     parser.add_argument("--config", type=str, default="Default")
     parser.add_argument("--org", type=str, default="ProgramDevOrg")
+
+    # Omit --faults to disable fault injection entirely.
+    parser.add_argument("--faults", type=str, default=None)
+
+    # Only relevant when --faults is provided.
+    parser.add_argument("--trace-visible", type=str2bool, default=True)
+
     args = parser.parse_args()
 
-    # OTel exporter -> Jaeger OTLP (you must run Jaeger container)
-    init_otlp_tracing(service_name="chatdev-programdev", endpoint="http://localhost:4317", insecure=True)
+    if args.faults:
+        enable_fault_injection(
+            args.faults,
+            trace_visible=args.trace_visible,
+        )
 
-    # Store full messages to JSONL for later fault injection comparisons
+    init_otlp_tracing(
+        service_name="chatdev-programdev",
+        endpoint="http://localhost:4317",
+        insecure=True,
+    )
+
     enable_message_store("out/messages.jsonl")
 
-    dataset_path = _resolve_dataset_path(args.dataset)
-    tasks = json.loads(dataset_path.read_text(encoding="utf-8"))
+    tasks = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
     tasks = tasks[: args.limit]
 
     for t in tasks:

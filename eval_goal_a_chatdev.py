@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from pathlib import Path
-from typing import Any, Optional, Dict, List
+from typing import Any, Optional, Dict, List, Tuple
 
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
@@ -140,7 +141,8 @@ def compute_metrics(trace_spans: list[dict]) -> dict:
                 if isinstance(dm, (int, float)):
                     injected_delay_ms += float(dm)
 
-    llm_spans = [s for s in trace_spans if isinstance((s.get("attributes") or {}).get("gen_ai.provider.name"), str)]
+    # Our llm_call wrapper sets gen_ai.operation.name="inference"
+    llm_spans = [s for s in trace_spans if (s.get("attributes") or {}).get("gen_ai.operation.name") == "inference"]
     llm_count = len(llm_spans)
     llm_total_ms = sum((s["end_time_unix_nano"] - s["start_time_unix_nano"]) / 1e6 for s in llm_spans)
 
@@ -195,7 +197,7 @@ def extract_fingerprints(trace_spans: list[dict]) -> dict:
         if isinstance(mid, str) and isinstance(sha, str) and s.get("kind") == "PRODUCER":
             a2a_send_sha[mid] = sha
 
-    # LLM input hashes grouped by phase+agent (good proxy for "no semantic drift" under delay faults)
+    # LLM input hashes grouped by phase+agent
     llm_in: dict[str, list[str]] = {}
     for s in sorted(trace_spans, key=lambda x: x.get("start_time_unix_nano", 0)):
         attrs = s.get("attributes") or {}
@@ -212,6 +214,44 @@ def extract_fingerprints(trace_spans: list[dict]) -> dict:
 
 def fingerprints_equal(a: dict, b: dict) -> bool:
     return a == b
+
+
+def infer_last_context(trace_spans: list[dict]) -> dict:
+    """
+    Best-effort localization: last seen segment + last seen agent_step (by start time).
+    """
+    last_seg = None
+    last_agent = None
+    last_span = None
+
+    for s in sorted(trace_spans, key=lambda x: x.get("start_time_unix_nano", 0)):
+        attrs = s.get("attributes") or {}
+        if "llmmas.segment.name" in attrs:
+            last_seg = {
+                "phase_name": attrs.get("llmmas.segment.name"),
+                "phase_order": attrs.get("llmmas.segment.order"),
+            }
+        if "llmmas.agent.id" in attrs:
+            last_agent = {"agent_id": attrs.get("llmmas.agent.id"), "step_index": attrs.get("llmmas.step.index")}
+        last_span = {"span_name": s.get("name"), "kind": s.get("kind")}
+
+    return {"last_segment": last_seg, "last_agent_step": last_agent, "last_span": last_span}
+
+
+def parse_token_overflow(err_text: str) -> dict:
+    """
+    Pull out Camel's token overflow hints if present.
+    """
+    info = {}
+    if "max_tokens_exceeded_by_camel" in err_text:
+        info["reason"] = "max_tokens_exceeded_by_camel"
+    m = re.search(r"'num_tokens':\s*(\d+)", err_text)
+    if m:
+        info["num_tokens"] = int(m.group(1))
+    m2 = re.search(r"'termination_reasons':\s*\[([^\]]+)\]", err_text)
+    if m2:
+        info["termination_reasons_raw"] = m2.group(1).strip()
+    return info
 
 
 # -----------------------------
@@ -254,7 +294,8 @@ def run_one_task(task: dict, config_name: str, org_name: str, model_type: ModelT
 
     session_id = f"programdev::{project_name}"
 
-    with default_span_factory.session(session_id=session_id):
+    # record exceptions on the session span for easier trace inspection
+    with default_span_factory.session(session_id=session_id) as span:
         config_path, phase_path, role_path = get_config_paths(config_name)
 
         chain = ChatChain(
@@ -268,10 +309,19 @@ def run_one_task(task: dict, config_name: str, org_name: str, model_type: ModelT
             code_path="",
         )
 
-        chain.pre_processing()
-        chain.make_recruitment()
-        chain.execute_chain()
-        chain.post_processing()
+        try:
+            chain.pre_processing()
+            chain.make_recruitment()
+            chain.execute_chain()
+            chain.post_processing()
+        except Exception as e:
+            try:
+                from opentelemetry.trace.status import Status, StatusCode
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, str(e)))
+            except Exception:
+                pass
+            raise
 
 
 def run_once(
@@ -298,8 +348,24 @@ def run_once(
 
     enable_message_store(str(out_dir / f"messages_{label}_{run_id}.jsonl"))
 
+    errors_by_sid: dict[str, dict] = {}
+
+    # run tasks (skip failures)
     for t in tasks:
-        run_one_task(t, config_name=config_name, org_name=org_name, model_type=ModelType.GPT_3_5_TURBO)
+        sid = f"programdev::{t.get('project_name', 'unknown')}"
+        try:
+            run_one_task(t, config_name=config_name, org_name=org_name, model_type=ModelType.GPT_3_5_TURBO)
+        except Exception as e:
+            err_text = str(e)
+            errors_by_sid[sid] = {
+                "session_id": sid,
+                "project_name": t.get("project_name"),
+                "error_type": type(e).__name__,
+                "error_text": err_text[:1000],
+                **parse_token_overflow(err_text),
+            }
+            # Continue to next task
+            continue
 
     trace.get_tracer_provider().force_flush()
     spans = exporter.get_finished_spans()
@@ -318,12 +384,21 @@ def run_once(
         sid = session_id_for_trace(t_spans)
         if sid is None:
             continue
-        per_session[sid] = {
+
+        entry = {
             "trace_id": tid,
             "metrics": compute_metrics(t_spans),
             "injection_points": extract_injection_points(t_spans),
             "fingerprints": extract_fingerprints(t_spans),
         }
+
+        if sid in errors_by_sid:
+            entry["error"] = {
+                **errors_by_sid[sid],
+                **infer_last_context(t_spans),
+            }
+
+        per_session[sid] = entry
 
     return {
         "label": label,
@@ -332,6 +407,7 @@ def run_once(
         "messages_file": str(out_dir / f"messages_{label}_{run_id}.jsonl"),
         "faults_file": str(faults_path) if faults_path else None,
         "per_session": per_session,
+        "errors_by_sid": errors_by_sid,
     }
 
 
@@ -347,7 +423,6 @@ def main():
     parser.add_argument("--out", type=str, default="out_chatdev_eval")
     args = parser.parse_args()
 
-    # Local trace capture
     exporter = InMemorySpanExporter()
     provider = TracerProvider(resource=Resource.create({"service.name": "chatdev-programdev-eval"}))
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -359,7 +434,7 @@ def main():
     dataset_path = _resolve_dataset_path(args.dataset)
     tasks = json.loads(dataset_path.read_text(encoding="utf-8"))[: args.limit]
 
-    # Faults: use phase_order=0 to avoid depending on exact phase names across configs
+    # Use phase_order=0 for robustness across config differences
     a1_yaml = f"""
 faults:
   - id: A1_LLM_DELAY
@@ -410,7 +485,7 @@ faults:
             )
         print(f"Completed repeat {r}/{args.repeats}")
 
-    # Aggregate by session_id (stable across runs)
+    # Aggregate by session_id
     all_sids = set()
     for label in runs:
         for run in runs[label]:
@@ -435,24 +510,38 @@ faults:
         },
         "artifacts": {
             "runs": {
-                label: [{"run_id": x["run_id"], "traces": x["traces_file"], "messages": x["messages_file"]} for x in lst]
+                label: [
+                    {
+                        "run_id": x["run_id"],
+                        "traces": x["traces_file"],
+                        "messages": x["messages_file"],
+                        "failures": list(x["errors_by_sid"].keys()),
+                    }
+                    for x in lst
+                ]
                 for label, lst in runs.items()
             }
         },
+        "failures": {},
         "results": {},
         "notes": {
             "matching_rule": "Runs matched by llmmas.session.id (stable). trace_id differs per run.",
-            "content_check": "Delay faults should not change A2A message sha or LLM input sha (temp=0-ish).",
+            "failure_handling": "If a task fails (e.g., max_tokens_exceeded_by_camel), we skip it and continue. Failures are recorded with best-effort last phase/agent from trace.",
         },
     }
 
-    # baseline fingerprints for change checks
-    baseline_fps: dict[str, list[dict]] = {}
-    baseline_metrics_by_sid: dict[str, list[dict]] = {}
+    # collect failures summary
+    for label in ("baseline", "a1_llm_delay", "a2_a2a_delay"):
+        all_fail = []
+        for run in runs[label]:
+            for sid, err in run["errors_by_sid"].items():
+                all_fail.append({**err, "run_id": run["run_id"]})
+        report["failures"][label] = {"count": len(all_fail), "items": all_fail}
+
+    # baseline metrics and fingerprints for comparisons (only successes)
+    baseline_by_runid: dict[str, dict] = {}
     for run in runs["baseline"]:
-        for sid, entry in run["per_session"].items():
-            baseline_fps.setdefault(sid, []).append(entry["fingerprints"])
-            baseline_metrics_by_sid.setdefault(sid, []).append(entry["metrics"])
+        baseline_by_runid[run["run_id"]] = run
 
     def vals(metrics_list: list[dict], key: str) -> list[float]:
         out = []
@@ -463,56 +552,87 @@ faults:
         return out
 
     for sid in sorted(all_sids):
-        if sid not in baseline_metrics_by_sid:
-            continue
+        # collect baseline successes by run_id
+        base_metrics = []
+        base_fp_ref = None
+        base_success_runs = []
 
-        base_metrics = baseline_metrics_by_sid[sid]
-        base_fp_ref = baseline_fps[sid][0] if baseline_fps.get(sid) else None
+        for run in runs["baseline"]:
+            if sid in run["errors_by_sid"]:
+                continue
+            entry = run["per_session"].get(sid)
+            if not entry:
+                continue
+            base_metrics.append(entry["metrics"])
+            base_success_runs.append(run["run_id"])
+            if base_fp_ref is None:
+                base_fp_ref = entry["fingerprints"]
+
+        if not base_metrics:
+            continue
 
         report["results"][sid] = {
             "baseline": {
+                "success_repeats": len(base_metrics),
                 "session_ms": median_iqr(vals(base_metrics, "session_ms")),
                 "llm_total_ms": median_iqr(vals(base_metrics, "llm_total_ms")),
                 "llm_call_count": median_iqr(vals(base_metrics, "llm_call_count")),
             }
         }
 
+        # scenario stats (only success repeats, and overhead only where both baseline+scenario succeed for same run_id)
         for label in ("a1_llm_delay", "a2_a2a_delay"):
-            metrics_list = []
+            met_list = []
             changed_flags = []
             injection_points = []
+            success_run_ids = []
 
             for run in runs[label]:
+                if sid in run["errors_by_sid"]:
+                    continue
                 entry = run["per_session"].get(sid)
                 if not entry:
                     continue
-                metrics_list.append(entry["metrics"])
+                met_list.append(entry["metrics"])
+                success_run_ids.append(run["run_id"])
                 injection_points.extend(entry.get("injection_points") or [])
                 if base_fp_ref is not None:
                     changed_flags.append(not fingerprints_equal(base_fp_ref, entry["fingerprints"]))
 
-            if not metrics_list:
+            if not met_list:
                 continue
 
-            # overhead vs baseline per repeat (aligned by repeat index)
+            # overhead computed on paired run_ids where both baseline and scenario succeeded
             overhead_vals = []
             amp_vals = []
-            for i in range(min(len(metrics_list), len(base_metrics))):
-                f = metrics_list[i]
-                b = base_metrics[i]
-                if not isinstance(f.get("session_ms"), (int, float)) or not isinstance(b.get("session_ms"), (int, float)):
+            paired = set(success_run_ids).intersection(set(base_success_runs))
+            for rid in sorted(paired):
+                b_run = baseline_by_runid.get(rid)
+                s_run = next((x for x in runs[label] if x["run_id"] == rid), None)
+                if not b_run or not s_run:
                     continue
-                overhead = float(f["session_ms"]) - float(b["session_ms"])
-                overhead_vals.append(overhead)
-                inj = float(f.get("injected_delay_ms") or 0.0)
-                if inj > 0:
-                    amp_vals.append(overhead / inj)
+                if sid in b_run["errors_by_sid"] or sid in s_run["errors_by_sid"]:
+                    continue
+                b_entry = b_run["per_session"].get(sid)
+                s_entry = s_run["per_session"].get(sid)
+                if not b_entry or not s_entry:
+                    continue
+                bms = b_entry["metrics"].get("session_ms")
+                sms = s_entry["metrics"].get("session_ms")
+                inj = s_entry["metrics"].get("injected_delay_ms") or 0.0
+                if isinstance(bms, (int, float)) and isinstance(sms, (int, float)):
+                    overhead = float(sms) - float(bms)
+                    overhead_vals.append(overhead)
+                    if isinstance(inj, (int, float)) and float(inj) > 0:
+                        amp_vals.append(overhead / float(inj))
 
             report["results"][sid][label] = {
-                "session_ms": median_iqr(vals(metrics_list, "session_ms")),
-                "injected_delay_ms": median_iqr(vals(metrics_list, "injected_delay_ms")),
-                "llm_total_ms": median_iqr(vals(metrics_list, "llm_total_ms")),
-                "llm_call_count": median_iqr(vals(metrics_list, "llm_call_count")),
+                "success_repeats": len(met_list),
+                "session_ms": median_iqr(vals(met_list, "session_ms")),
+                "injected_delay_ms": median_iqr(vals(met_list, "injected_delay_ms")),
+                "llm_total_ms": median_iqr(vals(met_list, "llm_total_ms")),
+                "llm_call_count": median_iqr(vals(met_list, "llm_call_count")),
+                "paired_overhead_repeats": len(overhead_vals),
                 "overhead_ms": median_iqr(overhead_vals) if overhead_vals else None,
                 "amplification": median_iqr(amp_vals) if amp_vals else None,
                 "content_change_rate": (sum(1 for x in changed_flags if x) / len(changed_flags)) if changed_flags else None,
